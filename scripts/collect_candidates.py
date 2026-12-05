@@ -20,8 +20,11 @@ content/source_whitelist.json 도메인만 남긴 뒤 원문 URL을 복원해 JS
 import argparse
 import json
 import os
+import random
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -34,6 +37,13 @@ sys.stderr.reconfigure(encoding="utf-8")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 KST = timezone(timedelta(hours=9))
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+# 원문 URL 복원은 후보마다 news.google.com 요청 2회라, 쉬지 않고 보내면 HTTP 429(요청 과다)로
+# 막힌다(2026-11-20 일부, 11-27·12-04 전부 실패). 요청 사이를 띄우고, 429가 이어지면 멈춘다.
+RESOLVE_DELAY = (0.5, 1.0)   # 요청 사이 무작위 간격(초)
+RETRY_WAIT = 30              # 429에 Retry-After가 없을 때 기다릴 시간(초)
+RETRY_WAIT_MAX = 60          # Retry-After 상한(초)
+RESOLVE_MAX_429 = 5          # 연속 429가 이 횟수면 복원 중단, 남은 후보는 WebSearch로 보강
 
 # 사회 브리핑 5개 축의 시딩 검색어. 넓은 원시 후보군을 얻는 출발점일 뿐이며,
 # 이 목록에 없는 시의성 있는 사안은 스킬이 WebSearch로 별도 보강한다.
@@ -97,6 +107,21 @@ def fetch_rss(query: str, when: str):
     return items
 
 
+def open_with_retry(req, timeout):
+    """429면 Retry-After(없으면 RETRY_WAIT, 최대 RETRY_WAIT_MAX)초 기다린 뒤 한 번만 다시 요청한다."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code != 429:
+            raise
+        try:
+            wait = min(int(e.headers.get("Retry-After") or RETRY_WAIT), RETRY_WAIT_MAX)
+        except ValueError:  # HTTP 날짜 형식이면 기본값
+            wait = RETRY_WAIT
+        time.sleep(wait)
+        return urllib.request.urlopen(req, timeout=timeout)
+
+
 def resolve_original_url(google_link: str):
     """news.google.com 리다이렉트 → 언론사 원문 URL (batchexecute 내부 API)."""
     m = re.search(r"/articles/([^?]+)", google_link)
@@ -104,7 +129,7 @@ def resolve_original_url(google_link: str):
         return None
     article_id = m.group(1)
     req = urllib.request.Request(google_link, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with open_with_retry(req, timeout=20) as resp:
         body = resp.read().decode("utf-8", errors="replace")
     sig = re.search(r'data-n-a-sg="([^"]+)"', body)
     ts = re.search(r'data-n-a-ts="([^"]+)"', body)
@@ -123,7 +148,8 @@ def resolve_original_url(google_link: str):
         data=data,
         headers={**HEADERS, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    time.sleep(random.uniform(*RESOLVE_DELAY))
+    with open_with_retry(req, timeout=20) as resp:
         text = resp.read().decode("utf-8", errors="replace")
     for line in text.splitlines():
         if '"Fbv4je"' not in line:
@@ -218,11 +244,25 @@ def main():
                 })
 
     print(f"화이트리스트 매체 후보 {len(candidates)}건 — 원문 URL 복원 중...", file=sys.stderr)
-    for c in candidates:
+    consecutive_429 = 0
+    for idx, c in enumerate(candidates):
+        if idx:
+            time.sleep(random.uniform(*RESOLVE_DELAY))
         try:
             c["url"] = resolve_original_url(c["google_link"])
+            consecutive_429 = 0
         except Exception as e:
             errors.append({"axis": c["axis"], "query": c["query"], "error": f"resolve 실패({c['title'][:30]}): {e}"})
+            if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+                consecutive_429 += 1
+            else:
+                consecutive_429 = 0
+            if consecutive_429 >= RESOLVE_MAX_429:
+                left = len(candidates) - idx - 1
+                message = f"resolve 중단: HTTP 429 연속 {consecutive_429}회 — 남은 {left}건 원문 URL 미복원(WebSearch로 보강)"
+                errors.append({"axis": "-", "query": "-", "error": message})
+                print(f"[수집 실패] {message}", file=sys.stderr)
+                break
 
     out_path = args.out or os.path.join(ROOT, "content", ".collect", f"candidates-{until}.json")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
